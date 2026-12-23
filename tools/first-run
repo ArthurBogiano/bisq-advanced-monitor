@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Interactive setup only. Never store --acceptTerms in the persistent unit.
+set -euo pipefail
+if (( EUID == 0 )) || [[ ! -t 0 ]]; then
+    echo "Run this interactively as your regular user." >&2
+    exit 1
+fi
+case "$#" in
+    0) flags=() ;;
+    1) [[ "$1" == --acceptTerms=true ]] || exit 2
+       flags=(--acceptTerms=true) ;;
+    *) exit 2 ;;
+esac
+
+detector="$HOME/.local/share/BisqDetector"
+config="$HOME/.config/bisq-monitor/detector.env"
+if [[ ! -d "$detector" || -L "$detector" || "$detector" -ef "$HOME/.local/share/Bisq" || ! -r "$config" ]]; then
+    echo "Expected an isolated detector. Check ./install.sh first." >&2
+    exit 1
+fi
+if systemctl --user is-active --quiet bisq-daemon.service; then
+    echo "Stop bisq-daemon.service before first-run." >&2
+    exit 1
+fi
+password=$(sed -n 's/^BISQ_DETECTOR_API_PASSWORD=//p' "$config")
+[[ -n "$password" ]] || { echo "Missing detector password." >&2; exit 1; }
+exec /usr/bin/bisq-daemon --appName=BisqDetector --appDataDir="$detector" \
+    --apiHost=127.0.0.1 --apiPort=10098 --nodePort=10099 \
+    --apiPassword="$password" --maxMemory=2048 "${flags[@]}"

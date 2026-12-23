@@ -1,22 +1,24 @@
 [Unit]
-Description=Bisq 1 headless daemon
+Description=Bisq 1 — detector de ofertas com carteira separada
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-Environment=JAVA_HOME=/usr/lib/jvm/java-21-openjdk
-EnvironmentFile=%h/.config/bisq/daemon.env
-ExecStart=/usr/bin/bisq-daemon --appDataDir=%h/.local/share/Bisq --apiPassword=${BISQ_API_PASSWORD} --apiPort=9998 --maxMemory=2048
-Restart=on-failure
-RestartSec=15
+EnvironmentFile=%h/.config/bisq-monitor/detector.env
+ExecStart=/usr/bin/bisq-daemon --appName=BisqDetector --appDataDir=%h/.local/share/BisqDetector --apiHost=127.0.0.1 --apiPort=10098 --nodePort=10099 --apiPassword=${BISQ_DETECTOR_API_PASSWORD} --maxMemory=2048
+Restart=always
+RestartSec=30
 TimeoutStopSec=120
 SuccessExitStatus=143
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/share/Bisq
+ReadWritePaths=%h/.local/share/BisqDetector
+InaccessiblePaths=-%h/.local/share/Bisq
+UMask=0077
 
 [Install]
 WantedBy=default.target

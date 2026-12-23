@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Bisq 1 (modo gráfico)
+GenericName=P2P Bitcoin Exchange
+Comment=Abre a carteira pessoal da Bisq sem interromper o detector de ofertas
+Exec=/usr/bin/bisq-desktop
+Icon=bisq-desktop
+Terminal=false
+Type=Application
+Categories=Utility;Finance;

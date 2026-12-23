@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="376" viewBox="0 0 1120 376" role="img" aria-labelledby="title desc">
+  <title id="title">bisq-top · demo</title>
+  <desc id="desc">Illustrative terminal with fictional BRL and EUR offers, live status indicators, recent events and keyboard shortcuts. No real market data.</desc>
+  <rect x="1" y="1" width="1118" height="374" rx="14" fill="#080f19" stroke="#233648" stroke-width="2"/>
+  <path d="M1 48H1119M1 325H1119" stroke="#233648"/>
+  <g font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="18" fill="#dae7ee">
+    <text x="28" y="31" fill="#6df2bc">$ <tspan fill="#edf6ff" font-weight="bold">bisq-top</tspan></text>
+    <text x="1090" y="31" text-anchor="end" fill="#ffb34f" font-size="15" letter-spacing="2">DEMO / BRL + EUR</text>
+    <g font-weight="bold" fill="#7dd9ed">
+      <text x="28" y="85">BISQ TOP</text>
+      <text x="1090" y="85" text-anchor="end" xml:space="preserve">BTC/BRL R$ 360.000,00   BTC/EUR € 60.000,00</text>
+    </g>
+    <text x="28" y="116" fill="#62ebaf" xml:space="preserve">Detector: ONLINE     DAO: OK</text>
+    <text x="1090" y="116" text-anchor="end" fill="#96acbf">Atualizado há 6s</text>
+    <text x="28" y="162" font-weight="bold">OPORTUNIDADES</text>
+    <rect x="18" y="175" width="1084" height="32" rx="4" fill="#113f36"/>
+    <path d="M19 175V207" stroke="#64edb5" stroke-width="3"/>
+    <g xml:space="preserve" font-size="18">
+      <text x="28" y="197" fill="#b2ffdb">COMPRAR BTC BRL   VANTAGEM 5.00%   342000.00/BTC    0.02000000 BTC   Pix        …demo-brl</text>
+      <text x="28" y="228">VENDER BTC EUR    VANTAGEM 4.00%    62400.00/BTC    0.03000000 BTC   SEPA       …demo-eur</text>
+    </g>
+    <text x="28" y="272" font-weight="bold">ALERTAS / EVENTOS</text>
+    <text x="28" y="302" fill="#96acbf">09:42:00 <tspan fill="#62ebaf">[OPORTUNIDADE]</tspan> COMPRAR BTC em BRL · Pix</text>
+    <text x="28" y="356" font-size="17" fill="#96acbf" xml:space="preserve"><tspan fill="#e9f4fc">↑/↓</tspan> navegar     <tspan fill="#e9f4fc">Enter</tspan> detalhes     <tspan fill="#e9f4fc">Tab</tspan> alternar seção     <tspan fill="#e9f4fc">q</tspan> sair</text>
+  </g>
+</svg>

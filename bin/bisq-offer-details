@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+password_file="$HOME/.config/bisq-monitor/detector.env"
+. "$password_file"
+export BISQ_DETECTOR_API_PASSWORD
+runtime=java
+if [ -x /opt/bisq-java/bin/java ]; then runtime=/opt/bisq-java/bin/java; fi
+exec "$runtime" -cp "/opt/bisq-cli/lib/*:/opt/bisq-daemon/lib/*:$HOME/.local/lib/bisq-monitor" \
+  BisqOfferDetails 127.0.0.1 10098 "$@"
