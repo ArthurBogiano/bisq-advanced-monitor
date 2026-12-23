@@ -1,7 +1,8 @@
 [Unit]
 Description=Monitor de ofertas Bisq com alertas no Telegram
 After=network-online.target bisq-daemon.service
-Wants=network-online.target
+Wants=network-online.target bisq-daemon.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -15,6 +16,8 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=%h/.local/state/bisq-monitor
+InaccessiblePaths=-%h/.local/share/Bisq
+UMask=0077
 
 [Install]
 WantedBy=default.target

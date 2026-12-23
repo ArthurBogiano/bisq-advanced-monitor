@@ -1,11 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 
-password_file="$HOME/.config/bisq/daemon.env"
+password_file="$HOME/.config/bisq-monitor/detector.env"
 if [[ ! -r "$password_file" ]]; then
     echo "Arquivo de credenciais não encontrado: $password_file" >&2
     exit 1
 fi
 
+case "${1:-}" in
+    getversion|getnetwork|getdaostatus|getbtcprice|gettxfeerate|getoffers|getoffer|getbalance|getavgbsqprice) ;;
+    *)
+        echo "Uso: bisqctl {getversion|getnetwork|getdaostatus|getbtcprice|gettxfeerate|getoffers|getoffer|getbalance|getavgbsqprice} [opções]" >&2
+        echo "Este utilitário consulta somente o detector, não a carteira pessoal." >&2
+        exit 2
+        ;;
+esac
 source "$password_file"
-exec /usr/bin/bisq-cli --host=127.0.0.1 --port="${BISQ_API_PORT:-9998}" --password="$BISQ_API_PASSWORD" "$@"
+exec /usr/bin/bisq-cli --host=127.0.0.1 --port=10098 --password="$BISQ_DETECTOR_API_PASSWORD" "$@"

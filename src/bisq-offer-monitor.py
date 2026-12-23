@@ -2,7 +2,6 @@
 """Monitor Bisq offers and notify state/health changes through Telegram."""
 
 import json
-import html
 import hashlib
 import logging
 import os
@@ -12,17 +11,16 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from decimal import Decimal, DecimalException
+from functools import lru_cache
+from html import escape
 from pathlib import Path
 
 HOME = Path.home()
 STATE_DIR = HOME / ".local/state/bisq-monitor"
 STATE_FILE = STATE_DIR / "state.json"
-ENV_FILE = HOME / ".config/bisq/daemon.env"
-DB_DIR = HOME / ".local/share/Bisq/btc_mainnet/db"
-CLI = "/usr/bin/bisq-cli"
+CLI = str(HOME / ".local/bin/bisqctl")
 OFFER_DETAILS = str(HOME / ".local/bin/bisq-offer-details")
-WALLET_DETAILS = str(HOME / ".local/bin/bisq-wallet-details")
-API_PORT = os.getenv("BISQ_API_PORT", "9998")
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 INTERVAL = int(os.getenv("MONITOR_INTERVAL", "60"))
@@ -32,17 +30,21 @@ OPPORTUNITY_CURRENCIES = tuple(
 MIN_ADVANTAGE_PCT = float(os.getenv("OPPORTUNITY_MIN_ADVANTAGE_PCT", "1.5"))
 REALERT_IMPROVEMENT_PCT = float(os.getenv("OPPORTUNITY_REALERT_IMPROVEMENT_PCT", "1.0"))
 MAX_OPPORTUNITY_ALERTS = int(os.getenv("OPPORTUNITY_MAX_ALERTS_PER_CYCLE", "3"))
+DEFAULT_MIN_PROFIT_CENTS = 8_000
+MIN_PROFIT_COMMANDS = ("/set_min_lucro", "/set-min-lucro")
 OPPORTUNITY_RESET_HOURS = int(os.getenv("OPPORTUNITY_RESET_HOURS", "24"))
 LOG = logging.getLogger("bisq-monitor")
-LAST_FEE_RATE = 0
+TAKER_FEE_CURRENCY = os.getenv("OPPORTUNITY_TAKER_FEE_CURRENCY", "BTC").upper()
+if TAKER_FEE_CURRENCY not in ("BTC", "BSQ"):
+    raise ValueError("OPPORTUNITY_TAKER_FEE_CURRENCY deve ser BTC ou BSQ")
+SATOSHIS_PER_BTC = 100_000_000
 
 
 def load_state():
     try:
         return json.loads(STATE_FILE.read_text())
     except (FileNotFoundError, json.JSONDecodeError, OSError):
-        return {"offers": {}, "healthy": None, "dao_synced": None,
-                "initialized": False}
+        return {}
 
 
 def save_state(state):
@@ -53,29 +55,40 @@ def save_state(state):
     temporary.replace(STATE_FILE)
 
 
-def daemon_password():
-    for line in ENV_FILE.read_text().splitlines():
-        if line.startswith("BISQ_API_PASSWORD="):
-            return line.split("=", 1)[1].strip().strip("\"").strip("'")
-    raise RuntimeError("BISQ_API_PASSWORD não encontrada")
+def initialize_detector_state(state):
+    if state.get("mode") == "detector":
+        return False
+    # These IDs can still be excluded from public signals. They are not live wallet data.
+    state["personal_offer_snapshot"] = state.pop("offers", {})
+    state.update(mode="detector", healthy=None, dao_synced=None,
+                 last_check=None, last_error=None, opportunity_error=None,
+                 price_error=None, market_prices={}, opportunities=[],
+                 opportunity_alerts={}, market_offer_count=0)
+    return True
 
 
 def cli(method, *args, timeout=25):
-    command = [CLI, "--host=127.0.0.1", f"--port={API_PORT}",
-               f"--password={daemon_password()}", method, *args]
-    try:
-        result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"{method} excedeu o limite de {timeout}s") from None
-    output = "\n".join(
-        line for line in (result.stdout + "\n" + result.stderr).splitlines()
-        if not line.startswith(("Aug ", "INFO:"))
-    ).strip()
-    if result.returncode:
-        raise RuntimeError(output or f"{method} falhou ({result.returncode})")
-    if output.startswith("Error:"):
-        raise RuntimeError(output)
-    return output
+    command = [CLI, method, *args]
+    for attempt in range(2):
+        try:
+            result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{method} excedeu o limite de {timeout}s") from None
+        error = next((line for line in (result.stderr + "\n" + result.stdout).splitlines()
+                      if line.startswith("Error:")), None)
+        if attempt == 0 and error and "maximum allowed number" in error:
+            time.sleep(1.2)
+            continue
+        if result.returncode or error:
+            raise RuntimeError(error or f"{method} falhou ({result.returncode})")
+        return result.stdout.strip()
+
+
+def dao_is_synced():
+    status = cli("getdaostatus").lower()
+    if status not in ("true", "false"):
+        raise RuntimeError("Resposta inesperada ao consultar o DAO do detector.")
+    return status == "true"
 
 
 def telegram(method, data=None, timeout=20):
@@ -95,10 +108,9 @@ def send(state, text):
     return True
 
 
-def send_html(text):
-    telegram("sendMessage", {"chat_id": CHAT_ID, "text": text,
-                              "parse_mode": "HTML",
-                              "disable_web_page_preview": "true"})
+@lru_cache(maxsize=1)
+def bot_username():
+    return telegram("getMe")["username"].lower()
 
 
 VALIDATION_FIELDS = ("direction", "currency", "price", "btc_range", "fiat_range",
@@ -118,8 +130,9 @@ def validation_token(state, offer_id):
     return "v#" + token
 
 
-def send_offer_report(state, text, item, reply_to=None):
-    data = {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true",
+def send_offer_report(state, html_text, item, reply_to=None):
+    data = {"chat_id": CHAT_ID, "text": html_text, "parse_mode": "HTML",
+            "disable_web_page_preview": "true",
             "reply_markup": json.dumps({"inline_keyboard": [[{
                 "text": "🔄 Validar oferta",
                 "callback_data": validation_token(state, item["id"]),
@@ -132,76 +145,6 @@ def send_offer_report(state, text, item, reply_to=None):
     while len(snapshots) > 100:
         snapshots.pop(next(iter(snapshots)))
     return message
-
-
-def wallet_details(command, address=None):
-    args = [WALLET_DETAILS, command]
-    if address:
-        args.append(address)
-    process = subprocess.run(args, text=True, capture_output=True, timeout=25)
-    if process.returncode:
-        stderr = process.stderr.strip()
-        detail = stderr.splitlines()
-        if "wallet is locked" in stderr.lower():
-            message = "wallet is locked"
-        else:
-            message = next((line.removeprefix("Error: ") for line in reversed(detail)
-                            if "Error:" in line or "Exception" in line),
-                           detail[-1] if detail else "erro desconhecido")
-        raise RuntimeError(message)
-    line = next((line for line in reversed(process.stdout.splitlines())
-                 if line.count("\t") == 3), None)
-    if not line:
-        raise RuntimeError("resposta inválida da carteira Bisq")
-    address_value, balance, confirmations, unused = line.split("\t")
-    return {"address": address_value, "balance_sats": int(balance),
-            "confirmations": int(confirmations), "unused": unused == "true"}
-
-
-def format_btc_sats(sats):
-    return f"{sats / 1e8:.8f} BTC".replace(".", ",")
-
-
-def deposit_reply(state):
-    deposit = state.get("deposit_watch")
-    if deposit and deposit.get("status") in ("waiting", "detected"):
-        send_html("💳 <b>Depósito BTC em acompanhamento</b>\n\n"
-                  f"Toque para copiar:\n<code>{deposit['address']}</code>\n\n"
-                  "Use /deposit_status para consultar ou /deposit_cancel para cancelar.")
-        return
-    try:
-        info = wallet_details("funding")
-    except Exception as exc:
-        text = str(exc)
-        if "locked" in text.lower() or "bloque" in text.lower():
-            text = "A carteira Bisq está bloqueada. Desbloqueie-a localmente e tente /deposit novamente."
-        send_html(f"❌ <b>Não foi possível gerar o depósito</b>\n{html.escape(text)}")
-        return
-    state["deposit_watch"] = {
-        "address": info["address"], "initial_balance_sats": info["balance_sats"],
-        "last_balance_sats": info["balance_sats"], "confirmations": info["confirmations"],
-        "status": "waiting", "started_at": datetime.now(timezone.utc).isoformat(),
-        "last_error": None,
-    }
-    send_html("💳 <b>Endereço para depósito BTC</b>\n\n"
-              f"Toque para copiar:\n<code>{info['address']}</code>\n\n"
-              "Vou avisar quando o pagamento aparecer e quando for confirmado.\n"
-              "⚠️ Envie somente BTC pela rede Bitcoin.")
-
-
-def deposit_status(state):
-    deposit = state.get("deposit_watch")
-    if not deposit:
-        send_html("ℹ️ Nenhum depósito em acompanhamento. Use /deposit.")
-        return
-    labels = {"waiting": "aguardando pagamento", "detected": "aguardando confirmação",
-              "complete": "confirmado", "cancelled": "cancelado"}
-    received = max(0, deposit.get("last_balance_sats", 0) -
-                   deposit.get("initial_balance_sats", 0))
-    send_html(f"📊 <b>Depósito: {labels.get(deposit.get('status'), deposit.get('status'))}</b>\n"
-              f"Recebido: {format_btc_sats(received)}\n"
-              f"Confirmações: {deposit.get('confirmations', 0)}\n"
-              f"<code>{deposit['address']}</code>")
 
 
 def process_telegram_updates(state):
@@ -226,20 +169,34 @@ def process_telegram_updates(state):
         message = update.get("message", {})
         if str(message.get("chat", {}).get("id")) != str(CHAT_ID):
             continue
-        command = message.get("text", "").strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
-        if command == "/deposit":
-            deposit_reply(state)
-        elif command in ("/deposit_status", "/depositstatus"):
-            deposit_status(state)
-        elif command in ("/deposit_cancel", "/depositcancel"):
-            if state.get("deposit_watch"):
-                state["deposit_watch"]["status"] = "cancelled"
-            send_html("✅ Acompanhamento do depósito cancelado.")
+        words = message.get("text", "").split(maxsplit=1)
+        if not words:
+            continue
+        command, _, target = words[0].lower().partition("@")
+        if target and (command == "/clear" or command in MIN_PROFIT_COMMANDS):
+            if target != bot_username():
+                continue
+        if command == "/clear":
+            if state.get("opportunity_rescan_requested"):
+                continue
+            state["opportunity_alerts"] = {}
+            state["opportunity_rescan_requested"] = True
+            save_state(state)
+            try:
+                send(state, "🔄 Fila de alertas zerada. Vou consultar a Bisq de novo e "
+                     "reenviar as oportunidades elegíveis.")
+            except Exception as exc:
+                LOG.warning("Não foi possível confirmar /clear no Telegram: %s", type(exc).__name__)
+        elif command in MIN_PROFIT_COMMANDS:
+            set_min_profit(state, words[1] if len(words) > 1 else "")
+        elif command in ("/deposit", "/deposit_status", "/depositstatus",
+                         "/deposit_cancel", "/depositcancel"):
+            send(state, "O bot agora só monitora o mercado. Gere endereços e confira "
+                 "depósitos na carteira da Bisq gráfica. Não deposite na carteira do detector.")
     return changed
 
 
 def process_validation_callback(state, callback):
-    global LAST_FEE_RATE
     message = callback.get("message", {})
     if str(message.get("chat", {}).get("id")) != str(CHAT_ID):
         telegram("answerCallbackQuery", {"callback_query_id": callback["id"],
@@ -257,11 +214,9 @@ def process_validation_callback(state, callback):
         telegram("sendMessage", {"chat_id": CHAT_ID, "reply_to_message_id": reply_to,
                                   "text": "❌ Não consegui identificar esta oferta."})
         return
-    known_rates = [int(item.get("tx_fee_rate_sat_vbyte", 0))
-                   for item in state.get("opportunities", [])]
-    if known_rates:
-        LAST_FEE_RATE = max(LAST_FEE_RATE, max(known_rates))
     try:
+        if not dao_is_synced():
+            raise RuntimeError("o detector está sincronizando. Tente novamente em instantes.")
         current = collect_market_offers().get(offer_id)
     except Exception as exc:
         telegram("sendMessage", {"chat_id": CHAT_ID, "reply_to_message_id": reply_to,
@@ -269,50 +224,35 @@ def process_validation_callback(state, callback):
         return
     if not current:
         telegram("sendMessage", {"chat_id": CHAT_ID, "reply_to_message_id": reply_to,
-                                  "text": "❌ Esta oferta não está mais disponível na Bisq."})
+                                  "parse_mode": "HTML",
+                                  "text": "❌ <s>Oferta ativa</s>\n"
+                                          "<i>Esta oferta não está mais disponível na Bisq.</i>"})
+        return
+    # An unchanged offer can fall below the floor as prices or fees move.
+    try:
+        prices = collect_market_prices()
+        eligible = meets_min_profit(current, prices, min_profit_cents(state))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        eligible = None
+    if eligible is None:
+        telegram("sendMessage", {"chat_id": CHAT_ID, "reply_to_message_id": reply_to,
+                                  "text": "⚠️ A oferta existe, mas não foi possível estimar o resultado agora."})
+        return
+    if not eligible:
+        telegram("sendMessage", {"chat_id": CHAT_ID, "reply_to_message_id": reply_to,
+                                  "parse_mode": "HTML",
+                                  "text": "⚠️ <b>Oferta não é mais vantajosa.</b>\n"
+                                          "O resultado ficou abaixo do mínimo configurado."})
         return
     previous = state.get("validation_snapshots", {}).get(str(reply_to), {})
     if validation_snapshot(current) == previous:
         telegram("sendMessage", {"chat_id": CHAT_ID, "reply_to_message_id": reply_to,
-                                  "text": "✅ Oferta válida e sem alterações."})
-        return
-    prices = state.get("market_prices", {})
-    if current["currency"] not in prices:
-        telegram("sendMessage", {"chat_id": CHAT_ID, "reply_to_message_id": reply_to,
-                                  "text": "⚠️ A oferta existe, mas a cotação está indisponível."})
+                                  "parse_mode": "HTML",
+                                  "text": "✅ <b>Oferta válida</b> · <i>sem alterações</i>"})
         return
     item = opportunity_for(current, prices)
-    send_offer_report(state, "🔄 OFERTA ATUALIZADA\n\n" + opportunity_report(item, prices),
-                      item, reply_to=reply_to)
-
-
-def check_deposit(state):
-    deposit = state.get("deposit_watch")
-    if not deposit or deposit.get("status") not in ("waiting", "detected"):
-        return
-    try:
-        info = wallet_details("address", deposit["address"])
-        deposit["last_error"] = None
-    except Exception as exc:
-        error = str(exc)
-        if error != deposit.get("last_error"):
-            send_html(f"⚠️ <b>Erro ao acompanhar depósito</b>\n{html.escape(error)}\n"
-                      "Tentarei novamente automaticamente.")
-            deposit["last_error"] = error
-        return
-    previous_status = deposit["status"]
-    deposit["last_balance_sats"] = info["balance_sats"]
-    deposit["confirmations"] = info["confirmations"]
-    received = info["balance_sats"] - deposit["initial_balance_sats"]
-    if received > 0 and info["confirmations"] > 0:
-        deposit["status"] = "complete"
-        send_html("✅ <b>Depósito confirmado na Bisq</b>\n"
-                  f"Valor: {format_btc_sats(received)}\n"
-                  f"Confirmações: {info['confirmations']}")
-    elif received > 0 and previous_status == "waiting":
-        deposit["status"] = "detected"
-        send_html("🟡 <b>Depósito detectado</b>\n"
-                  f"Valor: {format_btc_sats(received)}\nAguardando confirmação da rede Bitcoin.")
+    report = opportunity_report(item, prices, telegram_html=True)
+    send_offer_report(state, "<b>🔄 Oferta atualizada</b>\n\n" + report, item, reply_to=reply_to)
 
 
 def emit(state, kind, title, detail, telegram_text=None, telegram_item=None):
@@ -327,77 +267,7 @@ def emit(state, kind, title, detail, telegram_text=None, telegram_item=None):
             else:
                 send(state, telegram_text)
         except Exception as exc:
-            LOG.error("Falha ao enviar alerta ao Telegram: %s", exc)
-
-
-def sanitize_state(state):
-    try:
-        password = daemon_password()
-    except Exception:
-        return
-    for event in state.get("events", []):
-        event["detail"] = str(event.get("detail", "")).replace(password, "<redacted>")
-    if state.get("last_error"):
-        state["last_error"] = str(state["last_error"]).replace(password, "<redacted>")
-
-
-def currencies():
-    output = cli("getpaymentaccts")
-    result = {"BSQ"}
-    for line in output.splitlines()[1:]:
-        match = re.search(r"\s([A-Z]{3,5})\s+(?:PIX|SEPA|TRANSFERWISE|NATIONAL_BANK|BSQ_SWAP)\s+", line)
-        if match:
-            result.add(match.group(1))
-    return sorted(result)
-
-
-def parse_offers(output, currency):
-    offers = {}
-    for line in output.splitlines():
-        if not re.match(r"^(YES|NO)\s+(BUY|SELL)\s+", line):
-            continue
-        fields = re.split(r"\s{2,}", line.strip())
-        if len(fields) < 7:
-            continue
-        enabled, direction, price, btc_range, fiat_range = fields[:5]
-        offer_id = fields[-1].strip()
-        created = fields[-2].strip()
-        payment = fields[-3].strip()
-        offers[offer_id] = {
-            "id": offer_id, "enabled": enabled == "YES", "direction": direction,
-            "currency": currency, "price": price, "btc_range": btc_range,
-            "fiat_range": fiat_range, "payment": payment, "created": created,
-        }
-    return offers
-
-
-def parse_market_offers(output, currency):
-    """Parse public offer-book rows (which do not contain the Enabled column)."""
-    offers = {}
-    for line in output.splitlines():
-        if not re.match(r"^(BUY|SELL)\s+", line):
-            continue
-        fields = re.split(r"\s{2,}", line.strip())
-        if len(fields) < 7:
-            continue
-        direction, price, btc_range, fiat_range = fields[:4]
-        offer_id = fields[-1].strip()
-        offers[offer_id] = {
-            "id": offer_id, "direction": direction, "currency": currency,
-            "price": price, "btc_range": btc_range, "fiat_range": fiat_range,
-            "payment": fields[-3].strip(), "created": fields[-2].strip(),
-        }
-    return offers
-
-
-def collect_offers():
-    result = {}
-    for currency in currencies():
-        for direction in ("buy", "sell"):
-            output = cli("getmyoffers", f"--direction={direction}",
-                         f"--currency-code={currency}")
-            result.update(parse_offers(output, currency))
-    return result
+            LOG.error("Falha ao enviar alerta ao Telegram: %s", type(exc).__name__)
 
 
 def collect_market_prices():
@@ -409,12 +279,20 @@ def collect_market_prices():
         if not match:
             raise RuntimeError(f"Cotação BTC/{currency} inválida: {output}")
         prices[currency] = match.group(1).replace(",", "")
+    if TAKER_FEE_CURRENCY == "BSQ":
+        try:
+            output = cli("getavgbsqprice", "--days=1")
+            match = re.search(r"btc price:\s*([0-9.]+)", output)
+            if match and decimal_number(match.group(1)) > 0:
+                prices["BTC_PER_BSQ"] = match.group(1)
+        except (RuntimeError, DecimalException) as exc:
+            LOG.warning("Cotação BSQ indisponível; alertas suspensos: %s", exc)
     return prices
 
 
 def collect_market_offers():
-    global LAST_FEE_RATE
     result = {}
+    cycle_fee_rate = -1
     for currency in OPPORTUNITY_CURRENCIES:
         for direction in ("buy", "sell"):
             try:
@@ -427,12 +305,12 @@ def collect_market_offers():
                                    f"detalhes de ofertas falharam ({process.returncode})")
             for line in process.stdout.splitlines():
                 fields = line.split("\t")
-                if len(fields) != 17:
+                if len(fields) != 19:
                     continue
                 (offer_id, side, price, min_amount, amount, min_volume, volume,
                  payment, buyer_deposit, seller_deposit, tx_fee, maker_fee,
                  maker_fee_btc, created_ms, min_taker_fee, max_taker_fee,
-                 fee_rate) = fields
+                 fee_rate, min_bsq_fee, max_bsq_fee) = fields
                 minimum, maximum = int(min_amount) / 1e8, int(amount) / 1e8
                 btc_range = (f"{maximum:.8f}" if minimum == maximum else
                              f"{minimum:.8f} - {maximum:.8f}")
@@ -441,10 +319,11 @@ def collect_market_offers():
                     int(created_ms) / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
                 reported_fee_rate = int(fee_rate)
                 if reported_fee_rate > 0:
-                    LAST_FEE_RATE = reported_fee_rate
+                    cycle_fee_rate = reported_fee_rate
                 result[offer_id] = {
                     "id": offer_id, "direction": side, "currency": currency,
                     "price": price, "btc_range": btc_range, "fiat_range": fiat_range,
+                    "min_volume": min_volume, "volume": volume,
                     "payment": payment, "created": created,
                     "amount_sats": int(amount), "min_amount_sats": int(min_amount),
                     "buyer_deposit_sats": int(buyer_deposit),
@@ -453,9 +332,11 @@ def collect_market_offers():
                     "maker_fee_currency": "BTC" if maker_fee_btc == "true" else "BSQ",
                     "min_taker_fee_sats": int(min_taker_fee),
                     "max_taker_fee_sats": int(max_taker_fee),
-                    "tx_fee_rate_sat_vbyte": (reported_fee_rate if reported_fee_rate > 0
-                                               else LAST_FEE_RATE),
+                    "min_taker_fee_bsq_cents": int(min_bsq_fee),
+                    "max_taker_fee_bsq_cents": int(max_bsq_fee),
                 }
+    for item in result.values():
+        item["tx_fee_rate_sat_vbyte"] = cycle_fee_rate
     return result
 
 
@@ -463,8 +344,15 @@ def number(value):
     return float(str(value).replace(",", "").strip())
 
 
+def decimal_number(value):
+    parsed = Decimal(str(value).replace(",", "").strip())
+    if not parsed.is_finite():
+        raise ValueError("valor não finito")
+    return parsed
+
+
 def format_number(value, decimals=2):
-    rendered = f"{float(value):,.{decimals}f}"
+    rendered = f"{value:,.{decimals}f}"
     return rendered.replace(",", "X").replace(".", ",").replace("X", ".")
 
 
@@ -473,26 +361,35 @@ def format_money(value, currency):
     return f"{symbol} {format_number(value)}"
 
 
-def convert_fiat_range(value, source_currency, eur_brl):
-    values = re.findall(r"[0-9][0-9,]*(?:\.[0-9]+)?", str(value))
-    converted = []
-    for raw in values:
-        amount = number(raw)
-        converted.append(amount / eur_brl if source_currency == "BRL"
-                         else amount * eur_brl)
-    target = "EUR" if source_currency == "BRL" else "BRL"
-    return " – ".join(format_money(amount, target) for amount in converted)
+def min_profit_cents(state):
+    return state.get("min_profit_brl_cents", DEFAULT_MIN_PROFIT_CENTS)
 
 
-def btc_amounts(value):
-    values = re.findall(r"[0-9]+(?:\.[0-9]+)?", str(value))
-    amounts = [float(raw) for raw in values]
-    return (amounts[0], amounts[-1]) if amounts else (0.0, 0.0)
+def parse_brl_cents(text):
+    value = text.strip().removeprefix("R$").strip()
+    if re.fullmatch(r"[0-9]{1,12}(?:[,.][0-9]{1,2})?", value):
+        normalized = value.replace(",", ".")
+    elif re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{3}){1,3}(?:,[0-9]{1,2})?", value):
+        normalized = value.replace(".", "").replace(",", ".")
+    else:
+        raise ValueError("valor em reais inválido")
+    return int(Decimal(normalized) * 100)
 
 
-def format_range(values, formatter):
-    low, high = values
-    return formatter(low) if abs(low - high) < 1e-12 else f"{formatter(low)} – {formatter(high)}"
+def set_min_profit(state, text):
+    if not text.strip():
+        current = format_money(min_profit_cents(state) / 100, "BRL")
+        send(state, f"💰 Lucro mínimo atual: {current}. Para alterar, use /set_min_lucro 80.")
+        return
+    try:
+        cents = parse_brl_cents(text)
+    except ValueError:
+        send(state, "Informe um valor não negativo em reais, com até duas casas decimais. "
+             "Exemplo: /set_min_lucro 80,50")
+        return
+    state["min_profit_brl_cents"] = cents
+    save_state(state)
+    send(state, f"✅ Resultado parcial mínimo para alertas: {format_money(cents / 100, 'BRL')}.")
 
 
 def opportunity_for(offer, market_prices):
@@ -522,99 +419,132 @@ def opportunity_label(item):
             f'{item["payment"]} | ID …{item["id"][-12:]}')
 
 
-def opportunity_report(item, market_prices):
-    btc_brl = number(market_prices["BRL"])
-    btc_eur = number(market_prices["EUR"])
-    eur_brl = btc_brl / btc_eur
+def estimate_take(item, prices, fee_currency, fee_vsize=233):
+    """Desktop funding estimate; read-only DAO fees, without wallet selection."""
+    if fee_currency not in ("BTC", "BSQ") or fee_vsize <= 0:
+        raise ValueError("modelo de taxa inválido")
+    rate = item["tx_fee_rate_sat_vbyte"]
+    if rate <= 0:
+        raise ValueError("taxa de mineração indisponível")
+    per_tx = rate * fee_vsize
     currency = item["currency"]
-    native_range = item.get("fiat_range") or "não informado"
-    btc_range = btc_amounts(item.get("btc_range", ""))
-    capital_brl = tuple(amount * item["offer_price"] *
-                        (eur_brl if currency == "EUR" else 1) for amount in btc_range)
-    capital_eur = tuple(amount * item["offer_price"] /
-                        (eur_brl if currency == "BRL" else 1) for amount in btc_range)
-    gross_native = tuple(abs(item["offer_price"] - item["market_price"]) * amount
-                         for amount in btc_range)
-    gross_brl = tuple(value * (eur_brl if currency == "EUR" else 1)
-                      for value in gross_native)
-    gross_eur = tuple(value / (eur_brl if currency == "BRL" else 1)
-                      for value in gross_native)
-    deposit_pct = float(item.get("taker_deposit_pct", 0))
-    deposit_btc = tuple(amount * deposit_pct / 100 for amount in btc_range)
-    mining_sats = int(item.get("tx_fee_rate_sat_vbyte", 0)) * 233
-    taker_fee_sats = (int(item.get("min_taker_fee_sats", 0)),
-                      int(item.get("max_taker_fee_sats", 0)))
-    total_fee_btc = tuple((fee + mining_sats) / 1e8 for fee in taker_fee_sats)
-    wallet_btc = tuple(amount + deposit + fee for amount, deposit, fee in
-                       zip(btc_range, deposit_btc, total_fee_btc))
-    if item["action"] == "COMPRAR BTC":
-        wallet_btc = tuple(deposit + fee for deposit, fee in
-                           zip(deposit_btc, total_fee_btc))
-    wallet_brl = tuple(value * btc_brl for value in wallet_btc)
-    wallet_eur = tuple(value * btc_eur for value in wallet_btc)
-    wallet_fiat_lines = (
-        f"🇧🇷 Equivalente do saldo BTC: "
-        f"{format_range(wallet_brl, lambda value: format_money(value, 'BRL'))}\n"
-    )
-    if currency == "EUR":
-        wallet_fiat_lines += (
-            f"🇪🇺 Equivalente do saldo BTC: "
-            f"{format_range(wallet_eur, lambda value: format_money(value, 'EUR'))}\n"
-        )
-    net_native = tuple(gross - fee * item["market_price"] for gross, fee in
-                       zip(gross_native, total_fee_btc))
-    net_brl = tuple(value * (eur_brl if currency == "EUR" else 1)
-                    for value in net_native)
-    net_eur = tuple(value / (eur_brl if currency == "BRL" else 1)
-                    for value in net_native)
-    price_lines = (
-        f"🏷️ Oferta: {format_money(item['offer_price'], 'BRL')} / BTC\n"
-        f"📊 Mercado: {format_money(btc_brl, 'BRL')} / BTC\n"
-    )
-    range_lines = f"💵 Valor: {native_range} {currency}\n"
-    if currency == "EUR":
-        offer_brl = item["offer_price"] * eur_brl
-        converted_range = convert_fiat_range(native_range, currency, eur_brl)
-        price_lines = (
-            f"🏷️ Oferta: {format_money(item['offer_price'], 'EUR')} / BTC\n"
-            f"📊 Mercado: {format_money(btc_eur, 'EUR')} / BTC\n"
-            f"🇧🇷 Oferta em reais: {format_money(offer_brl, 'BRL')} / BTC\n"
-        )
-        range_lines += f"🇧🇷 Equivalente: {converted_range or 'não informado'}\n"
-    required = (f"{format_range(btc_range, lambda value: format_number(value, 8))} BTC"
-                if item["action"] == "VENDER BTC" else
-                format_range(capital_brl if currency == "BRL" else capital_eur,
-                             lambda value: format_money(value, currency)))
-    profit_lines = (
-        f"✅ Resultado líquido estimado: {format_range(net_brl, lambda value: format_money(value, 'BRL'))}\n"
-    )
-    if currency == "EUR":
-        profit_lines = (
-            f"✅ Resultado líquido estimado: {format_range(net_eur, lambda value: format_money(value, 'EUR'))}\n"
-            f"🇧🇷 Em reais: {format_range(net_brl, lambda value: format_money(value, 'BRL'))}\n"
-        )
-    return (
-        "🚀 OPORTUNIDADE BISQ\n"
-        f"🎯 {item['action']} • {format_number(item['advantage_pct'])}% de vantagem\n"
-        f"💳 {item.get('payment', 'não informado')} • {currency}\n\n"
-        f"{price_lines}"
-        f"₿ Quantidade: {item.get('btc_range', 'não informada')} BTC\n"
-        f"{range_lines}\n"
-        "💼 PARA ACEITAR\n"
-        f"👛 Principal: {required}\n"
-        f"🔐 Depósito de segurança: {format_number(deposit_pct)}% = "
-        f"{format_range(deposit_btc, lambda value: format_number(value, 8))} BTC\n"
-        f"🧾 Taxas estimadas: {format_range(total_fee_btc, lambda value: format_number(value, 8))} BTC\n"
-        f"👛 Carteira: {format_range(wallet_btc, lambda value: format_number(value, 8))} BTC\n"
-        f"{wallet_fiat_lines}"
-        f"{profit_lines}\n"
-        f"🆔 {item['id']}\n"
-        "ℹ️ Depósito devolvido ao concluir. Confirme os valores na Bisq."
-    )
+    market = decimal_number(prices[currency])
+    brl_per_btc = decimal_number(prices["BRL"])
+    if market <= 0 or brl_per_btc <= 0:
+        raise ValueError("cotação de referência indisponível")
+    fx = brl_per_btc / market
+    sell = item["direction"] == "BUY"
+    if item["direction"] not in ("BUY", "SELL"):
+        raise ValueError("lado da oferta desconhecido")
+    deposit = item["seller_deposit_sats" if sell else "buyer_deposit_sats"]
+    if deposit <= 0:
+        raise ValueError("caução indisponível")
+    btc_per_bsq = decimal_number(prices["BTC_PER_BSQ"]) if fee_currency == "BSQ" else Decimal(0)
+    if fee_currency == "BSQ" and btc_per_bsq <= 0:
+        raise ValueError("cotação BSQ indisponível")
+    divisor = SATOSHIS_PER_BTC if fee_currency == "BTC" else 100
+    suffix = "sats" if fee_currency == "BTC" else "bsq_cents"
+    rows = []
+    for prefix, amount_key, volume_key in (("min", "min_amount_sats", "min_volume"),
+                                            ("max", "amount_sats", "volume")):
+        amount = item[amount_key]
+        volume = decimal_number(item[volume_key])
+        trade_fee = item[f"{prefix}_taker_fee_{suffix}"]
+        if amount <= 0 or trade_fee <= 0 or volume <= 0:
+            raise ValueError("quantidade, liquidação ou taxa indisponível")
+        btc_fee = trade_fee if fee_currency == "BTC" else 0
+        # Only the fee-payment transaction can use the burnt BSQ's satoshis.
+        miner = 3 * per_tx - (min(trade_fee, per_tx) if fee_currency == "BSQ" else 0)
+        reference = Decimal(amount) * market / SATOSHIS_PER_BTC
+        margin = volume - reference if sell else reference - volume
+        bsq = Decimal(trade_fee) / 100 if fee_currency == "BSQ" else Decimal(0)
+        partial = (margin - Decimal(miner + btc_fee) * market / SATOSHIS_PER_BTC
+                   - bsq * btc_per_bsq * market)
+        rows.append({"transfer": volume, "reference": reference,
+                     "deposit_btc": Decimal(deposit) / SATOSHIS_PER_BTC,
+                     "trade_fee": Decimal(trade_fee) / divisor,
+                     "miner_btc": Decimal(miner) / SATOSHIS_PER_BTC,
+                     "wallet_btc": Decimal((amount if sell else 0) + deposit + btc_fee + miner)
+                     / SATOSHIS_PER_BTC,
+                     "partial": partial, "partial_brl": partial * fx})
+    return rows
 
 
-def evaluate_opportunities(state, public_offers, market_prices, my_offers):
-    own_ids = set(my_offers)
+def meets_min_profit(item, market_prices, threshold_cents):
+    """Return None if costs or quotes are missing, distinct from a known shortfall."""
+    try:
+        result = estimate_take(item, market_prices, TAKER_FEE_CURRENCY)[-1]
+        return result["partial_brl"] * 100 >= threshold_cents
+    except (DecimalException, KeyError, ValueError):
+        return None
+
+
+def opportunity_report(item, market_prices, *, telegram_html=False):
+    def style(text, tag):
+        return f"<{tag}>{escape(text, quote=False)}</{tag}>" if telegram_html else text
+
+    currency = item["currency"]
+    sell = item["direction"] == "BUY"
+    action = "🔴 VENDA DE BTC" if sell else "🟢 COMPRA DE BTC"
+    headline = style(f"{action} · {item.get('payment', 'não informado')}", "b")
+    offer_id = "ID: " + style(item["id"], "code")
+    try:
+        row = estimate_take(item, market_prices, TAKER_FEE_CURRENCY)[-1]
+    except (DecimalException, KeyError, ValueError):
+        warning = style("Estimativa indisponível.", "i")
+        return f"{headline}\n\n⚠️ {warning}\n\n{offer_id}"
+
+    btc = lambda value: format_number(value, 8) + " BTC"
+    brl_per_btc = decimal_number(market_prices["BRL"])
+    fx = brl_per_btc / decimal_number(market_prices[currency])
+    def money_with_brl(amount, amount_brl):
+        primary = style(format_money(amount, currency), "b")
+        if currency == "EUR":
+            primary += " " + style(f"(≈ {format_money(amount_brl, 'BRL')})", "i")
+        return primary
+
+    quantity = style(btc(Decimal(item["amount_sats"]) / SATOSHIS_PER_BTC), "b")
+    fiat = money_with_brl(row["transfer"], row["transfer"] * fx)
+
+    if row["partial"] < 0:
+        result_label = "📉 Perda estimada" if sell else "📉 Custo acima do mercado"
+        result_pct = format_number(abs(row["partial"]) / row["reference"] * 100)
+    else:
+        result_label = "📈 Ganho estimado" if sell else "📈 Economia estimada"
+        sign = "+" if row["partial"] > 0 else ""
+        result_pct = sign + format_number(row["partial"] / row["reference"] * 100)
+    result = money_with_brl(abs(row["partial"]), abs(row["partial_brl"]))
+
+    lines = [
+        style(f"{result_label}: {result_pct}%", "b"),
+        f"💰 {result}",
+        headline,
+    ]
+    if item["min_amount_sats"] != item["amount_sats"]:
+        lines.append("📌 " + style("Cálculo no máximo da oferta.", "i"))
+    wallet = style(btc(row["wallet_btc"]), "b")
+    wallet_brl = style(f"(≈ {format_money(row['wallet_btc'] * brl_per_btc, 'BRL')})", "i")
+    deposit = style(btc(row["deposit_btc"]), "b")
+    lines += [
+        "",
+        f"👛 Tenha na Bisq: {wallet} {wallet_brl}",
+        f"🔒 Caução incluída: {deposit} " + style("(retornável)", "i"),
+    ]
+    if TAKER_FEE_CURRENCY == "BSQ":
+        lines.append("🧾 Taxa à parte: " + style(f"{format_number(row['trade_fee'])} BSQ", "b"))
+    lines += [
+        "",
+        f"📤 Você entrega: {quantity}" if sell else f"📤 Você paga: {fiat}",
+        f"📥 Você recebe: {fiat if sell else quantity}",
+        "",
+        "ℹ️ " + style("Após taxas Bisq, vs. mercado. Custos externos não incluídos.", "i"),
+        offer_id,
+    ]
+    return "\n".join(lines)
+
+
+def evaluate_opportunities(state, public_offers, market_prices):
+    own_ids = state.get("personal_offer_snapshot", {})
     candidates = []
     for offer in public_offers.values():
         if offer["id"] in own_ids or offer["currency"] not in market_prices:
@@ -628,10 +558,16 @@ def evaluate_opportunities(state, public_offers, market_prices, my_offers):
     candidates.sort(key=lambda item: item["advantage_pct"], reverse=True)
 
     now = datetime.now(timezone.utc).astimezone()
+    now_stamp = now.isoformat(timespec="seconds")
     alerts = state.setdefault("opportunity_alerts", {})
+    threshold = min_profit_cents(state)
     alertable = []
     for item in candidates:
         previous = alerts.get(item["id"])
+        if not meets_min_profit(item, market_prices, threshold):
+            if previous:
+                previous["last_seen"] = now_stamp
+            continue
         improved = (previous and item["advantage_pct"] >=
                     float(previous.get("advantage_pct", 0)) + REALERT_IMPROVEMENT_PCT)
         if not previous or improved:
@@ -639,12 +575,12 @@ def evaluate_opportunities(state, public_offers, market_prices, my_offers):
         best_advantage = max(item["advantage_pct"],
                              float((previous or {}).get("advantage_pct", 0)))
         alerts[item["id"]] = {"advantage_pct": best_advantage,
-                              "last_seen": now.isoformat(timespec="seconds")}
+                              "last_seen": now_stamp}
 
     for item in alertable[:MAX_OPPORTUNITY_ALERTS]:
         detail = opportunity_label(item)
         emit(state, "opportunity", "OPORTUNIDADE DE MERCADO", detail,
-             opportunity_report(item, market_prices), telegram_item=item)
+             opportunity_report(item, market_prices, telegram_html=True), telegram_item=item)
 
     for offer_id in list(alerts):
         try:
@@ -654,52 +590,39 @@ def evaluate_opportunities(state, public_offers, market_prices, my_offers):
             expired = True
         if expired:
             alerts.pop(offer_id, None)
+    for item in candidates[:20]:
+        item["checked_report"] = opportunity_report(item, market_prices)
     return candidates[:20]
 
 
-def was_accepted(offer_id):
-    needle = offer_id.encode()
-    for name in ("PendingTrades", "ClosedTrades", "FailedTrades"):
-        try:
-            if needle in (DB_DIR / name).read_bytes():
-                return True
-        except OSError:
-            pass
-    return False
-
-
-def offer_label(offer):
-    side = "COMPRA" if offer["direction"] == "BUY" else "VENDA"
-    return (f'{side} {offer["currency"]} | {offer["btc_range"]} BTC | '
-            f'{offer["price"]} {offer["currency"]}/BTC | {offer["payment"]} | '
-            f'ID …{offer["id"][-12:]}')
-
-
 def check_once(state):
+    dao_synced = None
+    error = None
+    public_offers = None
     try:
-        dao_synced = cli("getdaostatus").strip().lower() == "true"
-        offers = collect_offers()
-        healthy = True
-        error = None
+        dao_synced = dao_is_synced()
+        if dao_synced:
+            public_offers = collect_market_offers()
     except Exception as exc:
-        dao_synced, offers, healthy, error = (False, state.get("offers", {}),
-                                               False, str(exc))
+        error = str(exc)
+    healthy = error is None
 
-    try:
-        market_prices = collect_market_prices()
-        price_error = None
-    except Exception as exc:
-        market_prices = state.get("market_prices", {})
-        price_error = str(exc)
+    market_prices = state.get("market_prices", {})
+    price_error = state.get("price_error")
+    if healthy:
+        try:
+            market_prices = collect_market_prices()
+            price_error = None
+        except Exception as exc:
+            price_error = str(exc)
 
-    try:
-        public_offers = collect_market_offers() if healthy else {}
-        opportunities = evaluate_opportunities(
-            state, public_offers, market_prices, offers) if market_prices else []
-        opportunity_error = None
-    except Exception as exc:
-        opportunities = state.get("opportunities", [])
-        opportunity_error = str(exc)
+    opportunities = state.get("opportunities", [])
+    opportunity_error = None
+    if public_offers is not None and not price_error and market_prices:
+        try:
+            opportunities = evaluate_opportunities(state, public_offers, market_prices)
+        except Exception as exc:
+            opportunity_error = str(exc)
 
     previous_price_error = state.get("price_error")
     if price_error and not previous_price_error:
@@ -710,48 +633,23 @@ def check_once(state):
 
     previous_health = state.get("healthy")
     if previous_health is True and not healthy:
-        emit(state, "error", "ERRO NA BISQ", f"API/daemon indisponível: {error[:500]}",
-             f"🚨 ERRO NA BISQ\nAPI/daemon indisponível. As ofertas podem não estar publicadas.\nDetalhe: {error[:500]}")
-    elif previous_health is False and healthy:
-        emit(state, "recovered", "BISQ RECUPERADA", "API/daemon voltou a responder.",
-             "✅ Bisq recuperada\nAPI/daemon voltou a responder.")
+        emit(state, "error", "DETECTOR BISQ INDISPONÍVEL", error[:500],
+             "🚨 Detector Bisq indisponível. A carteira pessoal não foi afetada.")
+    elif previous_health is False and healthy and dao_synced:
+        emit(state, "recovered", "DETECTOR BISQ RECUPERADO", "Livro público voltou a responder.",
+             "✅ Detector Bisq recuperado. Consultas ao mercado retomadas.")
 
     previous_dao = state.get("dao_synced")
     if healthy and previous_dao is True and not dao_synced:
-        emit(state, "warning", "DAO NÃO SINCRONIZADO", "As ofertas podem ficar indisponíveis.",
-             "⚠️ Bisq perdeu a sincronização do DAO. As ofertas podem ficar indisponíveis.")
-    elif healthy and previous_dao is False and dao_synced:
-        emit(state, "recovered", "DAO SINCRONIZADO", "Sincronização restabelecida.",
-             "✅ Sincronização do DAO restabelecida.")
+        emit(state, "warning", "DETECTOR SINCRONIZANDO", "Consultas ao mercado temporariamente suspensas.",
+             "⚠️ Detector Bisq sincronizando. A validação de ofertas será retomada depois da sincronização.")
+    elif previous_dao is False and dao_synced and healthy:
+        emit(state, "recovered", "DETECTOR SINCRONIZADO", "Sincronização concluída.")
 
-    if healthy and state.get("initialized"):
-        old = state.get("offers", {})
-        for offer_id, offer in offers.items():
-            before = old.get(offer_id)
-            if before and before.get("enabled") and not offer["enabled"]:
-                emit(state, "paused", "OFERTA PAUSADA", offer_label(offer),
-                     "⏸️ OFERTA PAUSADA\n" + offer_label(offer))
-            elif before and not before.get("enabled") and offer["enabled"]:
-                emit(state, "active", "OFERTA REATIVADA", offer_label(offer),
-                     "▶️ OFERTA REATIVADA\n" + offer_label(offer))
-            elif not before:
-                emit(state, "active", "NOVA OFERTA ATIVA", offer_label(offer),
-                     "🆕 OFERTA ATIVA\n" + offer_label(offer))
-        for offer_id, offer in old.items():
-            if offer_id not in offers:
-                accepted = was_accepted(offer_id)
-                title = "OFERTA ACEITA" if accepted else "OFERTA REMOVIDA"
-                emit(state, "accepted" if accepted else "removed", title, offer_label(offer),
-                     ("🤝" if accepted else "🗑️") + f" {title}\n{offer_label(offer)}")
-
-    check_deposit(state)
-
-    state.update({"offers": offers, "healthy": healthy,
-                  "market_prices": market_prices,
-                  "opportunities": opportunities,
-                  "opportunity_error": opportunity_error,
-                  "price_error": price_error,
-                  "dao_synced": dao_synced, "initialized": state.get("initialized") or healthy,
+    state.update({"healthy": healthy, "market_prices": market_prices,
+                  "market_offer_count": len(public_offers) if public_offers is not None else 0,
+                  "opportunities": opportunities, "opportunity_error": opportunity_error,
+                  "price_error": price_error, "dao_synced": dao_synced,
                   "last_check": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
                   "last_error": error})
     save_state(state)
@@ -759,18 +657,22 @@ def check_once(state):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if TOKEN in ("", "CHANGE_ME") or not re.fullmatch(r"-?[0-9]+", CHAT_ID):
+        raise SystemExit("Configure TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID no telegram.env.")
     state = load_state()
-    sanitize_state(state)
-    LOG.info("Monitor iniciado; intervalo=%ss; chat_id=%s", INTERVAL, CHAT_ID)
+    if initialize_detector_state(state):
+        save_state(state)
+    LOG.info("Monitor iniciado; intervalo=%ss", INTERVAL)
     next_check = 0.0
     while True:
         try:
             if process_telegram_updates(state):
                 save_state(state)
-        except Exception:
-            LOG.exception("Falha ao consultar comandos do Telegram")
+        except Exception as exc:
+            LOG.warning("Falha ao consultar comandos do Telegram: %s", type(exc).__name__)
         now = time.monotonic()
-        if now < next_check:
+        rescan_requested = state.pop("opportunity_rescan_requested", False)
+        if not rescan_requested and now < next_check:
             time.sleep(min(2, next_check - now))
             continue
         try:

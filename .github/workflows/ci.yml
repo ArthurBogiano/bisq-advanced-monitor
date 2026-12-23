@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Offline tests and repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check shell scripts
+        run: |
+          for file in install.sh install-updater.sh bin/bisq-{auto-update,gui} bin/bisqctl tools/first-run; do
+            bash -n "$file"
+          done
+          sh -n bin/bisq-offer-details
+      - name: Check Python, documentation and examples
+        run: |
+          python3 -m py_compile src/bisq-offer-monitor.py bin/bisq-top tools/chat-id.py
+          python3 -B -m unittest discover -s tests -v

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly BISQ_USER="${BISQ_USER:-bisq}"
+readonly BISQ_USER="${BISQ_USER:-${SUDO_USER:-}}"
+[[ -n "$BISQ_USER" && "$BISQ_USER" != root ]] || {
+    echo 'Use sudo a partir da conta do monitor ou defina BISQ_USER.' >&2
+    exit 1
+}
 readonly USER_ID="$(id -u "$BISQ_USER")"
 readonly USER_HOME="$(getent passwd "$BISQ_USER" | cut -d: -f6)"
 readonly RUNTIME_DIR="/run/user/$USER_ID"
 readonly TELEGRAM_ENV="$USER_HOME/.config/bisq-monitor/telegram.env"
-readonly DAEMON_ENV="$USER_HOME/.config/bisq/daemon.env"
 readonly LOCK_FILE="/run/lock/bisq-auto-update.lock"
 readonly RELEASE_API="https://api.github.com/repos/bisq-network/bisq/releases/latest"
 readonly STATE_DIR="/var/lib/bisq-auto-update"
@@ -36,11 +39,12 @@ load_config() {
 
 notify() {
     local message=$1
-    [[ -n "$telegram_token" && -n "$telegram_chat_id" ]] || return 0
-    curl --fail --silent --show-error --max-time 20 \
-        --request POST "https://api.telegram.org/bot${telegram_token}/sendMessage" \
-        --data-urlencode "chat_id=${telegram_chat_id}" \
-        --data-urlencode "text=${message}" >/dev/null || true
+    [[ "$telegram_token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && "$telegram_chat_id" =~ ^-?[0-9]+$ ]] || return 0
+    # Keep credentials out of process arguments. Only validated fields enter curl's config.
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\ndata-urlencode = "chat_id=%s"\n' \
+        "$telegram_token" "$telegram_chat_id" |
+        curl --disable --config - --fail --silent --max-time 20 \
+            --data-urlencode "text=${message}" >/dev/null || true
 }
 
 user_systemctl() {
@@ -146,14 +150,9 @@ user_systemctl start bisq-daemon.service
 user_systemctl start bisq-offer-monitor.service
 services_stopped=false
 
-api_password="$(sed -n 's/^BISQ_API_PASSWORD=//p' "$DAEMON_ENV" | head -n1)"
-api_port="$(sed -n 's/^BISQ_API_PORT=//p' "$DAEMON_ENV" | head -n1)"
-api_port="${api_port:-9998}"
 healthy=false
 for _ in $(seq 1 36); do
-    if runuser -u "$BISQ_USER" -- /usr/bin/bisq-cli \
-        --host=127.0.0.1 --port="$api_port" --password="$api_password" \
-        getversion >/dev/null 2>&1; then
+    if runuser -u "$BISQ_USER" -- "$USER_HOME/.local/bin/bisqctl" getversion >/dev/null 2>&1; then
         healthy=true
         break
     fi
